@@ -538,7 +538,11 @@
             // AI Chat state
             chatHistory: [],
             isChatRecording: false,
-            showAIHints: true
+            showAIHints: true,
+            // Lịch sử lưu trên Cloudflare
+            chatLog: [],
+            lastFeedback: null,
+            recordings: []
         };
 
         const smartPlayers = {
@@ -552,6 +556,7 @@
         // 2. KHỞI TẠO & THÔNG BÁO TOAST
         // =========================================================================
         window.onload = function() {
+            isRestoring = true;
             initVoices();
             if (speechSynthesis.onvoiceschanged !== undefined) {
                 speechSynthesis.onvoiceschanged = initVoices;
@@ -560,6 +565,7 @@
             handleSourceTextChange();
             renderChunks();
             resetChatSession();
+            loadStateFromCloud();
         };
 
         function showToast(message, type = 'info') {
@@ -905,6 +911,7 @@
             const splitSentences = raw.match(/[^.!?]+[.!?]+|[^.!?]+$/g) || [];
             state.sentences = splitSentences.map(s => s.trim()).filter(s => s.length > 0);
             state.userAudioBlobs = {};
+            applySavedRecordings();
 
             document.getElementById('sentence-count-badge').textContent = `${state.sentences.length} câu được tách tự động`;
 
@@ -914,6 +921,7 @@
             state.dictationIndex = 0;
             updateDictationUI();
             generateBlanksExercise();
+            scheduleSave();
         }
 
         async function generateTextWithAI() {
@@ -1208,6 +1216,7 @@ Transcribe ONLY the exact German words you hear the speaker actually say. Do not
                         reader.onloadend = () => {
                             const dataUrl = reader.result;
                             state.userAudioBlobs[index] = dataUrl;
+                            saveRecordingToCloud(state.sentences[index], dataUrl);
 
                             const player = document.getElementById(`shadow-audio-player-${index}`);
                             const replayBtn = document.getElementById(`shadow-replay-btn-${index}`);
@@ -1306,6 +1315,7 @@ Transcribe ONLY the exact German words you hear the speaker actually say. Do not
                     reader.onloadend = async () => {
                         const dataUrl = reader.result;
                         state.userAudioBlobs[idx] = dataUrl;
+                        saveRecordingToCloud(state.sentences[idx], dataUrl);
 
                         const player = document.getElementById(`shadow-audio-player-${idx}`);
                         const replayBtn = document.getElementById(`shadow-replay-btn-${idx}`);
@@ -1413,6 +1423,7 @@ Transcribe ONLY the exact German words you hear the speaker actually say. Do not
             document.getElementById('dictation-progress').textContent = `Câu ${current} / ${total}`;
             document.getElementById('dictation-input').value = '';
             document.getElementById('dictation-result').classList.add('hidden');
+            scheduleSave();
         }
 
         function prevDictationSentence() {
@@ -1667,6 +1678,8 @@ Transcribe ONLY the exact German words you hear the speaker actually say. Do not
         function resetChatSession() {
             const topic = getActiveChatTopic();
             state.chatHistory = [];
+            state.chatLog = [];
+            state.lastFeedback = null;
             const chatBox = document.getElementById('chat-messages');
             chatBox.innerHTML = '';
 
@@ -1733,7 +1746,7 @@ Transcribe ONLY the exact German words you hear the speaker actually say. Do not
                 };
             }
 
-            appendChatMessage('ai', openingGerman, openingVietnamese, initialHints);
+            logChatMessage('ai', openingGerman, openingVietnamese, initialHints);
             state.chatHistory.push({ role: 'model', text: openingGerman });
         }
 
@@ -1887,7 +1900,7 @@ Transcribe ONLY the exact German words you hear the speaker actually say. Do not
             if (!userText) return;
 
             input.value = '';
-            appendChatMessage('user', userText);
+            logChatMessage('user', userText);
             state.chatHistory.push({ role: 'user', text: userText });
 
             const sendBtn = document.getElementById('btn-send-chat');
@@ -1921,7 +1934,7 @@ Nhiệm vụ của bạn gồm các phần sau và PHẢI trả về đúng đ�
             try {
                 const responseJson = await callGeminiStructured(systemPrompt, userPrompt);
                 
-                appendChatMessage('ai', responseJson.replyGerman, responseJson.replyVietnamese, {
+                logChatMessage('ai', responseJson.replyGerman, responseJson.replyVietnamese, {
                     vocabHints: responseJson.vocabHints,
                     sampleReplies: responseJson.sampleReplies
                 });
@@ -1929,6 +1942,8 @@ Nhiệm vụ của bạn gồm các phần sau và PHẢI trả về đúng đ�
                 speakGerman(responseJson.replyGerman);
 
                 renderGrammarFeedback(userText, responseJson);
+                state.lastFeedback = { userText, data: responseJson };
+                scheduleSave();
             } catch (err) {
                 showToast('Không thể kết nối AI lúc này. Vui lòng thử gửi lại!', 'error');
                 feedbackPanel.innerHTML = `<p class="text-xs text-rose-600 p-3 bg-rose-50 rounded-xl">Có lỗi xảy ra khi phân tích câu. Bạn hãy thử gửi lại nhé.</p>`;
@@ -2038,6 +2053,119 @@ Nhiệm vụ của bạn gồm các phần sau và PHẢI trả về đúng đ�
             });
             const jsonText = result?.candidates?.[0]?.content?.parts?.[0]?.text;
             return JSON.parse(jsonText);
+        }
+
+        // =========================================================================
+        // 11. LƯU & ĐỒNG BỘ LỊCH SỬ (Cloudflare KV)
+        // =========================================================================
+        const MAX_RECORDINGS = 5;      // chỉ giữ 5 bản ghi âm mới nhất
+        const MAX_CHAT_ITEMS = 100;    // giữ tối đa 100 tin nhắn gần nhất
+        let saveTimer = null;
+        let isRestoring = false;
+        let cloudLoaded = false;       // chỉ lưu khi đã tải lịch sử thành công (tránh ghi đè mất dữ liệu)
+
+        function logChatMessage(sender, de, vi = '', hints = null) {
+            appendChatMessage(sender, de, vi, hints);
+            state.chatLog.push({ sender, de, vi, hints });
+            if (state.chatLog.length > MAX_CHAT_ITEMS) state.chatLog = state.chatLog.slice(-MAX_CHAT_ITEMS);
+            scheduleSave();
+        }
+
+        function scheduleSave() {
+            if (isRestoring || !cloudLoaded) return;
+            clearTimeout(saveTimer);
+            saveTimer = setTimeout(saveStateToCloud, 2000);
+        }
+
+        async function saveStateToCloud() {
+            const data = {
+                sourceText: state.sourceText,
+                presetValue: document.getElementById('preset-select').value,
+                dictationIndex: state.dictationIndex,
+                chatTopic: document.getElementById('chat-topic-select').value,
+                customChatTopic: document.getElementById('custom-chat-topic-input').value,
+                chatLog: state.chatLog.slice(-MAX_CHAT_ITEMS),
+                chatHistory: state.chatHistory.slice(-MAX_CHAT_ITEMS),
+                lastFeedback: state.lastFeedback
+            };
+            try {
+                await fetch('/api/history', {
+                    method: 'PUT',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify(data)
+                });
+            } catch (e) {
+                console.warn('Không lưu được lịch sử:', e);
+            }
+        }
+
+        async function saveRecordingToCloud(sentence, dataUrl) {
+            if (!sentence || !cloudLoaded) return;
+            state.recordings = state.recordings.filter(r => r.text !== sentence);
+            state.recordings.push({ text: sentence, dataUrl, time: Date.now() });
+            state.recordings = state.recordings.slice(-MAX_RECORDINGS);
+            try {
+                await fetch('/api/history?part=audio', {
+                    method: 'PUT',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify(state.recordings)
+                });
+            } catch (e) {
+                console.warn('Không lưu được bản ghi âm:', e);
+            }
+        }
+
+        function applySavedRecordings() {
+            (state.recordings || []).forEach(r => {
+                const idx = state.sentences.indexOf(r.text);
+                if (idx !== -1) state.userAudioBlobs[idx] = r.dataUrl;
+            });
+        }
+
+        async function loadStateFromCloud() {
+            isRestoring = true;
+            try {
+                const res = await fetch('/api/history');
+                if (!res.ok) throw new Error('HTTP ' + res.status);
+                const { state: saved, audio } = await res.json();
+                state.recordings = Array.isArray(audio) ? audio : [];
+
+                if (saved) {
+                    if (saved.sourceText) {
+                        document.getElementById('source-textarea').value = saved.sourceText;
+                        document.getElementById('preset-select').value = saved.presetValue || 'custom';
+                        handleSourceTextChange();
+                    }
+                    if (typeof saved.dictationIndex === 'number' && saved.dictationIndex < state.sentences.length) {
+                        state.dictationIndex = saved.dictationIndex;
+                        updateDictationUI();
+                    }
+                    if (saved.chatTopic) {
+                        document.getElementById('chat-topic-select').value = saved.chatTopic;
+                        document.getElementById('custom-chat-topic-input').value = saved.customChatTopic || '';
+                        document.getElementById('custom-chat-topic-box').classList.toggle('hidden', saved.chatTopic !== 'custom');
+                    }
+                    if (Array.isArray(saved.chatLog) && saved.chatLog.length > 0) {
+                        document.getElementById('chat-messages').innerHTML = '';
+                        state.chatLog = saved.chatLog;
+                        state.chatHistory = Array.isArray(saved.chatHistory) ? saved.chatHistory : [];
+                        saved.chatLog.forEach(m => appendChatMessage(m.sender, m.de, m.vi, m.hints));
+                        if (saved.lastFeedback) {
+                            state.lastFeedback = saved.lastFeedback;
+                            renderGrammarFeedback(saved.lastFeedback.userText, saved.lastFeedback.data);
+                        }
+                    }
+                }
+
+                applySavedRecordings();
+                renderShadowingList();
+                cloudLoaded = true;
+            } catch (e) {
+                console.warn('Không tải được lịch sử:', e);
+                showToast('Không tải được lịch sử đã lưu. Tạm thời sẽ không lưu để tránh mất dữ liệu cũ.', 'warning');
+            } finally {
+                isRestoring = false;
+            }
         }
     </script>
 </body>
