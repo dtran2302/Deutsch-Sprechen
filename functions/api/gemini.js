@@ -1,6 +1,6 @@
 // Đổi tên model ở đây nếu muốn (xem tên trên openrouter.ai/models)
 const MODEL_MAP = {
-    "gemini-2.5-flash": "google/gemini-3.5-flash",
+      "gemini-2.5-flash": "google/gemini-3.1-flash-lite",
 };
 
 export async function onRequestPost({ request, env }) {
