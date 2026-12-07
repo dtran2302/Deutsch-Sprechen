@@ -1044,6 +1044,22 @@
             }
         }
 
+        function downsampleBuffer(buffer, inRate, outRate) {
+            if (outRate >= inRate) return buffer;
+            const ratio = inRate / outRate;
+            const newLen = Math.round(buffer.length / ratio);
+            const result = new Float32Array(newLen);
+            let offsetBuffer = 0;
+            for (let i = 0; i < newLen; i++) {
+                const nextOffset = Math.round((i + 1) * ratio);
+                let accum = 0, count = 0;
+                for (let j = offsetBuffer; j < nextOffset && j < buffer.length; j++) { accum += buffer[j]; count++; }
+                result[i] = count ? accum / count : 0;
+                offsetBuffer = nextOffset;
+            }
+            return result;
+        }
+
         function encodeWAVFromBuffers(buffers, sampleRate) {
             let totalLength = 0;
             for (let i = 0; i < buffers.length; i++) totalLength += buffers[i].length;
@@ -1053,35 +1069,37 @@
                 merged.set(buffers[i], offset);
                 offset += buffers[i].length;
             }
-            const buffer = new ArrayBuffer(44 + merged.length * 2);
+            const outRate = Math.min(16000, sampleRate);
+            const pcm = downsampleBuffer(merged, sampleRate, outRate);
+            const buffer = new ArrayBuffer(44 + pcm.length * 2);
             const view = new DataView(buffer);
             const writeStr = (pos, str) => {
                 for (let i = 0; i < str.length; i++) view.setUint8(pos + i, str.charCodeAt(i));
             };
             writeStr(0, 'RIFF');
-            view.setUint32(4, 36 + merged.length * 2, true);
+            view.setUint32(4, 36 + pcm.length * 2, true);
             writeStr(8, 'WAVE');
             writeStr(12, 'fmt ');
             view.setUint32(16, 16, true);
             view.setUint16(20, 1, true);
             view.setUint16(22, 1, true);
-            view.setUint32(24, sampleRate, true);
-            view.setUint32(28, sampleRate * 2, true);
+            view.setUint32(24, outRate, true);
+            view.setUint32(28, outRate * 2, true);
             view.setUint16(32, 2, true);
             view.setUint16(34, 16, true);
             writeStr(36, 'data');
-            view.setUint32(40, merged.length * 2, true);
+            view.setUint32(40, pcm.length * 2, true);
             let idx = 44;
-            for (let i = 0; i < merged.length; i++, idx += 2) {
-                const s = Math.max(-1, Math.min(1, merged[i]));
-                view.setInt16(idx, s < 0 ? s * 0x8000 : s * 0x7FFF, true);
+            for (let i = 0; i < pcm.length; i++, idx += 2) {
+                const v = Math.max(-1, Math.min(1, pcm[i]));
+                view.setInt16(idx, v < 0 ? v * 0x8000 : v * 0x7FFF, true);
             }
             return new Blob([view], { type: 'audio/wav' });
         }
 
         async function transcribeAudioWithGemini(base64Audio, mimeType, targetSentence) {
             const url = "/api/gemini?model=gemini-2.5-flash";
-            const prompt = `Listen carefully to this German audio recording. The speaker is practicing reading this target sentence: "${targetSentence}".
+            const prompt = `Listen carefully to this German audio recording. The speaker is a Vietnamese learner of German (level A2) practicing reading this target sentence: "${targetSentence}".
 Transcribe ONLY the exact German words you hear the speaker actually say. Do not auto-correct mispronounced or skipped words—transcribe what was truly spoken. Return ONLY the transcribed German text without quotes, punctuation, or explanation. If the audio is silent or unintelligible, return empty string.`;
 
             const payload = {
@@ -1157,7 +1175,7 @@ Transcribe ONLY the exact German words you hear the speaker actually say. Do not
             if (isIOSDevice) {
                 stopSpeech();
                 if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
-                    showToast('Hãy mở trang này bằng Safari trên iPhone để thu âm nhé!', 'warning');
+                    showToast('Thiết bị không hỗ trợ thu âm. Hãy thử trình duyệt khác nhé!', 'warning');
                     await finalizeShadowingSentence(index);
                     return;
                 }
@@ -1182,7 +1200,7 @@ Transcribe ONLY the exact German words you hear the speaker actually say. Do not
                     source.connect(processor);
                     processor.connect(audioCtx.destination);
                 } catch (err) {
-                    showToast('Không mở được Micro. Hãy cấp quyền Micro cho Safari!', 'warning');
+                    showToast('Không mở được Micro. Hãy cấp quyền Micro cho trình duyệt!', 'warning');
                     await finalizeShadowingSentence(index);
                 }
                 return;
@@ -1825,74 +1843,132 @@ Transcribe ONLY the exact German words you hear the speaker actually say. Do not
                 .trim();
         }
 
-        let chatRecognition = null;
-        function toggleChatRecording() {
-            const SpeechRecognition = window.SpeechRecognition || window.webkitSpeechRecognition;
-            if (!SpeechRecognition) {
-                showToast('Thiết bị không hỗ trợ nhận diện giọng nói trực tiếp. Bạn hãy dùng micro trên bàn phím điện thoại hoặc gõ chữ nhé!', 'warning');
+        let chatCapture = null;
+        let chatTranscribing = false;
+
+        async function toggleChatRecording() {
+            if (chatTranscribing) return;
+            if (state.isChatRecording) {
+                await stopChatRecordingAndTranscribe();
+                return;
+            }
+            if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+                showToast('Thiết bị không hỗ trợ thu âm. Bạn hãy gõ chữ nhé!', 'warning');
+                return;
+            }
+            try {
+                stopSpeech();
+                const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+                const AudioContextClass = window.AudioContext || window.webkitAudioContext;
+                const ctx = new AudioContextClass();
+                if (ctx.state === 'suspended') await ctx.resume();
+                const source = ctx.createMediaStreamSource(stream);
+                const processor = ctx.createScriptProcessor(4096, 1, 1);
+                const buffers = [];
+                processor.onaudioprocess = (e) => {
+                    buffers.push(new Float32Array(e.inputBuffer.getChannelData(0)));
+                };
+                source.connect(processor);
+                processor.connect(ctx.destination);
+                chatCapture = { stream, ctx, processor, buffers, rate: ctx.sampleRate || 44100 };
+                state.isChatRecording = true;
+                setChatMicUI('recording');
+            } catch (err) {
+                showToast('Không mở được Micro. Hãy cấp quyền Micro cho trình duyệt!', 'warning');
+            }
+        }
+
+        async function stopChatRecordingAndTranscribe() {
+            if (!state.isChatRecording || !chatCapture) return;
+            state.isChatRecording = false;
+            const { stream, ctx, processor, buffers, rate } = chatCapture;
+            chatCapture = null;
+            try {
+                processor.disconnect();
+                stream.getTracks().forEach(t => t.stop());
+                await ctx.close();
+            } catch (e) {}
+
+            if (buffers.length === 0) {
+                setChatMicUI('idle');
                 return;
             }
 
+            chatTranscribing = true;
+            setChatMicUI('transcribing');
+            try {
+                const base64 = await blobToBase64(encodeWAVFromBuffers(buffers, rate));
+                const text = await transcribeChatAudio(base64);
+                if (text) {
+                    const input = document.getElementById('chat-text-input');
+                    input.value = input.value.trim() ? `${input.value.trim()} ${text}` : text;
+                } else {
+                    showToast('Không nghe rõ, bạn nói lại to và gần micro hơn nhé!', 'warning');
+                }
+            } catch (err) {
+                showToast('Không nhận diện được giọng nói, bạn thử lại nhé!', 'error');
+            } finally {
+                chatTranscribing = false;
+                setChatMicUI('idle');
+            }
+        }
+
+        function blobToBase64(blob) {
+            return new Promise((resolve, reject) => {
+                const reader = new FileReader();
+                reader.onloadend = () => resolve(String(reader.result).split(',')[1]);
+                reader.onerror = reject;
+                reader.readAsDataURL(blob);
+            });
+        }
+
+        function setChatMicUI(mode) {
             const btn = document.getElementById('btn-mic-toggle');
             const label = document.getElementById('mic-btn-label');
             const icon = document.getElementById('mic-icon');
-            const input = document.getElementById('chat-input') || document.getElementById('chat-text-input');
-
-            if (state.isChatRecording && chatRecognition) {
-                chatRecognition.stop();
-                return;
-            }
-
-            if (chatRecognition) {
-                try { chatRecognition.abort(); } catch (e) {}
-            }
-
-            chatRecognition = new SpeechRecognition();
-            chatRecognition.lang = 'de-DE';
-            chatRecognition.continuous = !isIOSDevice;
-            chatRecognition.interimResults = false;
-
-            let baseText = input.value ? input.value.trim() + ' ' : '';
-
-            chatRecognition.onstart = () => {
-                state.isChatRecording = true;
-                btn.classList.add('recording-active');
+            btn.classList.toggle('recording-active', mode === 'recording');
+            btn.disabled = mode === 'transcribing';
+            if (mode === 'recording') {
                 icon.className = 'fa-solid fa-stop-circle text-base';
                 label.textContent = 'Đang nghe... (Suy nghĩ thoải mái, bấm lại để Dừng)';
-            };
-
-            chatRecognition.onresult = (event) => {
-                let chunk = '';
-                for (let i = event.resultIndex; i < event.results.length; ++i) {
-                    if (event.results[i].isFinal) {
-                        chunk += event.results[i][0].transcript + ' ';
-                    }
-                }
-                if (chunk) {
-                    baseText += chunk;
-                    input.value = cleanRecognizedGerman(baseText);
-                }
-            };
-
-            chatRecognition.onerror = (event) => {
-                if (event.error !== 'no-speech' && event.error !== 'aborted') {
-                    showToast('Lỗi micro: ' + event.error, 'warning');
-                }
-            };
-
-            chatRecognition.onend = () => {
-                state.isChatRecording = false;
-                btn.classList.remove('recording-active');
+            } else if (mode === 'transcribing') {
+                icon.className = 'fa-solid fa-spinner fa-spin text-base';
+                label.textContent = 'Đang nhận diện giọng nói...';
+            } else {
                 icon.className = 'fa-solid fa-microphone text-base';
                 label.textContent = 'Bấm để nói tiếng Đức (Không giới hạn thời gian)';
-            };
+            }
+        }
 
-            chatRecognition.start();
+        async function transcribeChatAudio(base64Audio) {
+            const url = "/api/gemini?model=gemini-2.5-flash";
+            const prompt = `This is a recording of a Vietnamese learner of German (level A2) speaking German.
+Transcribe EXACTLY the German words the speaker said.
+- KEEP all grammar mistakes, wrong verb forms and wrong word order. Do NOT correct anything.
+- If a word is mispronounced, write the German word the learner most likely intended.
+- Do not translate, do not explain, no quotes. Return ONLY the German text.
+- If the audio is silent or unintelligible, return an empty string.`;
+            const payload = {
+                contents: [{
+                    parts: [
+                        { text: prompt },
+                        { inlineData: { mimeType: 'audio/wav', data: base64Audio } }
+                    ]
+                }]
+            };
+            const result = await fetchWithRetry(url, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify(payload)
+            });
+            const text = (result?.candidates?.[0]?.content?.parts?.[0]?.text || '').trim();
+            return text.replace(/^["„“']+|["“']+$/g, '').trim();
         }
 
         async function sendChatMessage() {
-            if (state.isChatRecording && chatRecognition) {
-                chatRecognition.stop();
+            if (chatTranscribing) return;
+            if (state.isChatRecording) {
+                await stopChatRecordingAndTranscribe();
             }
 
             const input = document.getElementById('chat-text-input');
