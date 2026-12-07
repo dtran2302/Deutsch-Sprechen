@@ -1072,7 +1072,7 @@
         }
 
         async function transcribeAudioWithGemini(base64Audio, mimeType, targetSentence) {
-            const url = `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${apiKey}`;
+            const url = "/api/gemini?model=gemini-2.5-flash";
             const prompt = `Listen carefully to this German audio recording. The speaker is practicing reading this target sentence: "${targetSentence}".
 Transcribe ONLY the exact German words you hear the speaker actually say. Do not auto-correct mispronounced or skipped words—transcribe what was truly spoken. Return ONLY the transcribed German text without quotes, punctuation, or explanation. If the audio is silent or unintelligible, return empty string.`;
 
@@ -1986,7 +1986,7 @@ Nhiệm vụ của bạn gồm các phần sau và PHẢI trả về đúng đ�
         }
 
         async function callGeminiText(prompt) {
-            const url = `https://generativelanguage.googleapis.com/v1beta/models/gemini-3-flash-preview:generateContent?key=${apiKey}`;
+            const url = "/api/gemini?model=gemini-2.5-flash";
             const payload = { contents: [{ parts: [{ text: prompt }] }] };
             const result = await fetchWithRetry(url, {
                 method: 'POST',
@@ -1997,7 +1997,7 @@ Nhiệm vụ của bạn gồm các phần sau và PHẢI trả về đúng đ�
         }
 
         async function callGeminiStructured(systemInstruction, userPrompt) {
-            const url = `https://generativelanguage.googleapis.com/v1beta/models/gemini-3-flash-preview:generateContent?key=${apiKey}`;
+            const url = "/api/gemini?model=gemini-2.5-flash";
             const payload = {
                 contents: [{ parts: [{ text: userPrompt }] }],
                 systemInstruction: { parts: [{ text: systemInstruction }] },
